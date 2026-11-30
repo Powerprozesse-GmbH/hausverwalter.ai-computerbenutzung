@@ -1,9 +1,10 @@
 """Computer-use agent loop: Claude (or another vision model) controls this Mac or Windows PC.
 
-HV_PROVIDER=hausverwalter (default, customers): Claude through the hausverwalter.ai API
-(HV_API_BASE), which forwards to Claude on AWS Bedrock (EU), checks and bills the customer's
-KI-Credits. Key from the OS key store (api_key.py). Same beta tool and loop as bedrock, plus
-the headers X-HV-Client and X-HV-Task-Id (no content). 402 budget_exhausted ends the task.
+HV_PROVIDER=hausverwalter (default, customers): GPT-5.6 Luna through the hausverwalter.ai
+Responses API (HV_API_BASE), which selects the model and checks and bills KI-Credits.
+Technical failures switch the task to Claude Sonnet via the Messages API. Set
+HV_CLOUD_ENGINE=sonnet to start with Sonnet. Account errors end the task. Both engines use
+the customer's key (api_key.py) and send X-HV-Client and X-HV-Task-Id on every call.
 Internal tests:
 HV_PROVIDER=bedrock: beta tool computer_20251124, action in input.action.
 HV_PROVIDER=vertex: GA computer toolset, action is the tool_use block's name.
@@ -39,12 +40,13 @@ from pathlib import Path
 from typing import Any, Callable
 
 import anthropic
+import openai
 from anthropic import AnthropicBedrock, AnthropicVertex
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import bedrock_computer_use as metering  # noqa: E402
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 REGION = "eu-central-1"
 MODEL = os.environ.get("HV_MODEL", "eu.anthropic.claude-sonnet-5-5")
 # Model calls per message. 40 stopped a 6-document download halfway, long autonomous runs need more (01.11.2026); budget gates still apply.
@@ -55,6 +57,7 @@ BEDROCK_PRICES = {"claude-sonnet-4-6": {"input": 3.00, "output": 15.00, "cache_w
 PROVIDERS = ("hausverwalter", "bedrock", "vertex", "azure", "tensorx")
 HV_API_BASE = os.environ.get("HV_API_BASE", "https://api.hausverwalter.ai/api/v1/computer-use")
 HV_CLOUD_MODEL = os.environ.get("HV_CLOUD_MODEL", "claude-sonnet-4-6")  # the hausverwalter.ai server picks the Bedrock EU profile
+HV_LUNA_MODEL = "gpt-5.6-luna"  # the server selects the deployment
 # Local estimate only, the server bills: Bedrock list price Sonnet 4.6, EU +10 % (metering.REGIONAL_PREMIUM).
 HV_CLOUD_PRICES = {"input": 3.00, "output": 15.00, "cache_write": 3.75, "cache_read": 0.30}
 CLIENT_HEADER = f"hausverwalter-computer/{VERSION}"
@@ -404,6 +407,7 @@ class Session:
     tokens_out: int = 0
     error_count: int = 0  # anonymous counter, the only thing kept about errors
     provider: str = field(default_factory=lambda: os.environ.get("HV_PROVIDER", "hausverwalter"))
+    cloud_engine: str = field(init=False, default="luna")
     calls: int = 0  # model calls in the current conversation (COMPACT_AFTER_CALLS)
     previous_response_id: str | None = None  # azure: server-side history
     open_calls: list[Any] = field(default_factory=list)  # azure: computer calls not answered yet (stop, safety check)
@@ -420,13 +424,15 @@ class Session:
     def __post_init__(self) -> None:
         if self.provider not in PROVIDERS:
             raise ValueError(f"HV_PROVIDER must be one of {PROVIDERS}, not {self.provider!r}")
+        if self.provider == "hausverwalter" and os.environ.get("HV_CLOUD_ENGINE") == "sonnet":
+            self.cloud_engine = "sonnet"
         if privacy_forced():
             self.privacy = True
         self._compose_system()
         if hasattr(self.screen, "stop_event"):
             self.screen.stop_event = self.stop_event  # long typing and glides end mid-way on Stopp
         if not self.client:
-            self.client = _make_client(self.provider)
+            self.client = _make_client(self.provider, self.cloud_engine)
         # Customers: the hausverwalter.ai server meters and bills, nothing is stored here.
         self.con = None if self.provider == "hausverwalter" else metering.open_db()
 
@@ -451,7 +457,7 @@ class Session:
     def model(self) -> str:
         """Vertex: bare model id. Azure: deployment name. Bedrock: tenant's application inference profile (cost tags in AWS), else the plain EU profile."""
         if self.provider == "hausverwalter":
-            return HV_CLOUD_MODEL
+            return HV_LUNA_MODEL if self.cloud_engine == "luna" else HV_CLOUD_MODEL
         if self.provider == "vertex":
             return VERTEX_MODEL
         if self.provider == "azure":
@@ -506,7 +512,7 @@ class Session:
         self.notice = ""
         self.asked.append(text)
         shot = self._grab()
-        if self.provider == "azure":
+        if self.provider == "azure" or (self.provider == "hausverwalter" and self.cloud_engine == "luna"):
             texts = _texts_block(self.screen)
             if self.open_calls:
                 # calls left open by Stopp or a safety check get the current screen; sending again approves the checks
@@ -617,13 +623,29 @@ class Session:
                 return
             request = {"model": self.model(), "instructions": self.system, "tools": [{"type": "computer"}],
                        "reasoning": {"effort": EFFORT}, "input": items, "previous_response_id": self.previous_response_id}
+            if self.provider == "hausverwalter":
+                request["extra_headers"] = {"X-HV-Task-Id": self.task_id}
             try:
                 response = self._call(lambda: self.client.responses.create(**request))
             except Stopped:
                 return  # the chain stays at the last answered response; the next message starts a fresh one
+            except openai.APIStatusError as exc:
+                if self.provider != "hausverwalter":
+                    raise
+                if exc.status_code < 500 and self._account_problem(exc):
+                    return
+                if exc.status_code in (400, 408) or exc.status_code >= 500:
+                    self._fallback_to_sonnet()
+                    return
+                raise
+            except openai.APIConnectionError:
+                if self.provider != "hausverwalter":
+                    raise
+                self._fallback_to_sonnet()
+                return
             self.previous_response_id = response.id
             self.chain_calls += 1
-            self._meter(_AzureUsage(response.usage.input_tokens, response.usage.output_tokens), AZURE_MODEL, AZURE_PRICE_PER_MTOK, AZURE_PREMIUM)
+            self._meter(_AzureUsage(response.usage.input_tokens, response.usage.output_tokens), self.model(), AZURE_PRICE_PER_MTOK, AZURE_PREMIUM)
             for item in response.output:
                 if item.type == "message":
                     text = "".join(part.text for part in item.content if part.type == "output_text").strip()
@@ -657,6 +679,19 @@ class Session:
             if extra or texts:
                 items.append(_user_input([*extra, *([texts] if texts else [])]))
         self._halt_steps()
+
+    def _fallback_to_sonnet(self) -> None:
+        if self.stop_event.is_set():
+            return
+        self.client = hausverwalter_client(self.client.api_key)
+        self.cloud_engine = "sonnet"
+        self.log("Wechsle auf Claude Sonnet")
+        self.previous_response_id, self.chain_calls, self.calls = None, 0, 0
+        self.open_calls.clear()
+        self._drain_inbox()  # include notes that arrived during the failed call in the recap
+        self.messages = []
+        self._add_user([{"type": "text", "text": self._recap()}, *_look(self._grab(), self.screen)])
+        self._run()
 
     def _run_chat(self) -> None:
         """OpenAI chat completions with our `computer` function (TensorX). Screenshots come back as a user message."""
@@ -753,19 +788,25 @@ class Session:
         else:
             self.cost_micro_usd += metering.record_usage(self.con, self.tenant_id, self.task_id, usage, None, model, price, premium)
 
-    def _account_problem(self, exc: anthropic.APIStatusError) -> bool:
+    def _account_problem(self, exc: anthropic.APIStatusError | openai.APIStatusError) -> bool:
         """hausverwalter.ai refusals end the task with one clear line. Other providers' errors are raised."""
-        if exc.status_code == 402 and _error_type(exc) == "budget_exhausted":
+        status = exc.status_code
+        error_type = _error_type(exc)
+        if status == 400 and self.provider == "hausverwalter":
+            status = {"budget_exhausted": 402, "authentication_error": 401,
+                      "permission_error": 403, "rate_limit_error": 429}.get(error_type, status)
+        if status == 402 and (error_type == "budget_exhausted" or self.provider == "hausverwalter"):
             self._problem(_error_message(exc) or BUDGET_EXHAUSTED)
-        elif exc.status_code == 401:
+            self._set_fehlerart("guthaben")
+        elif status == 401:
             self._problem(KEY_INVALID)
         elif self.provider != "hausverwalter":
             return False
-        elif exc.status_code == 403:
+        elif status == 403:
             self._problem(KEY_FORBIDDEN)
-        elif exc.status_code == 429:
+        elif status == 429:
             self._problem(TOO_MANY_CALLS)
-        elif exc.status_code >= 500:
+        elif status >= 500:
             self._problem(SERVICE_DOWN)
         else:
             return False
@@ -949,20 +990,25 @@ def hausverwalter_client(key: str, http_client: Any = None) -> anthropic.Anthrop
     return anthropic.Anthropic(base_url=HV_API_BASE, auth_token=key, default_headers={"X-HV-Client": CLIENT_HEADER}, http_client=http_client)
 
 
-def _make_client(provider: str) -> Any:
+def hausverwalter_luna_client(key: str, http_client: Any = None) -> openai.OpenAI:
+    return openai.OpenAI(base_url=HV_API_BASE.rstrip("/") + "/v1", api_key=key,
+                         default_headers={"X-HV-Client": CLIENT_HEADER}, max_retries=0, http_client=http_client)
+
+
+def _make_client(provider: str, cloud_engine: str) -> Any:
     if provider == "hausverwalter":
         key = load_api_key()
         if not key:
             raise MissingKey(NO_KEY)
-        return hausverwalter_client(key)
+        if cloud_engine == "sonnet":
+            return hausverwalter_client(key)
+        return hausverwalter_luna_client(key)
     if provider == "vertex":
         return _vertex_client()
     if provider == "azure":
         return _azure_client()
     if provider == "tensorx":
-        from openai import OpenAI
-
-        return OpenAI(base_url=TENSORX_URL, api_key=os.environ["TENSORX_API_KEY"])
+        return openai.OpenAI(base_url=TENSORX_URL, api_key=os.environ["TENSORX_API_KEY"])
     return AnthropicBedrock(aws_region=REGION)
 
 
@@ -973,22 +1019,24 @@ def _vertex_client() -> AnthropicVertex:
 
 def _azure_client() -> Any:
     """Azure OpenAI v1 endpoint (Responses API); start.command supplies both values at start, nothing on disk."""
-    from openai import OpenAI
-
-    return OpenAI(base_url=os.environ["AZURE_RESPONSES_BASE_URL"].rstrip("/"), api_key=os.environ["AZURE_API_KEY"])
+    return openai.OpenAI(base_url=os.environ["AZURE_RESPONSES_BASE_URL"].rstrip("/"), api_key=os.environ["AZURE_API_KEY"])
 
 
-def _error_type(exc: anthropic.APIStatusError) -> str | None:
-    """error.type from an error body like {"type": "error", "error": {"type": "budget_exhausted", ...}}."""
+def _error_body(exc: anthropic.APIStatusError | openai.APIStatusError) -> dict[str, Any]:
+    """The SDK may retain the outer error envelope or return just the inner object."""
     body = exc.body if isinstance(exc.body, dict) else {}
     error = body.get("error")
-    return error.get("type") if isinstance(error, dict) else None
+    return error if isinstance(error, dict) else body
 
 
-def _error_message(exc: anthropic.APIStatusError) -> str | None:
-    body = exc.body if isinstance(exc.body, dict) else {}
-    error = body.get("error")
-    return error.get("message") if isinstance(error, dict) else None
+def _error_type(exc: anthropic.APIStatusError | openai.APIStatusError) -> str | None:
+    value = _error_body(exc).get("type")
+    return value if isinstance(value, str) else None
+
+
+def _error_message(exc: anthropic.APIStatusError | openai.APIStatusError) -> str | None:
+    value = _error_body(exc).get("message")
+    return value if isinstance(value, str) else None
 
 
 def _stopped_result(tool_use: Any) -> dict[str, Any]:

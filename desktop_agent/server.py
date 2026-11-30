@@ -105,7 +105,7 @@ class State:
         """False right after Stopp, even while the worker still winds down."""
         return bool(self.thread and self.thread.is_alive()) and not self.session.stop_event.is_set()
 
-    def send(self, text: str, fenster: str | None = None, datenschutz: bool = False) -> None:
+    def send(self, text: str, fenster: str | None = None, datenschutz: bool = False, neuer_auftrag: bool = False) -> None:
         """New task or answer when idle; while a task runs it goes to the model as a message."""
         if not text:
             return
@@ -122,6 +122,12 @@ class State:
         if fenster:
             self.session = self.make_session(self.log, fenster=fenster)
             if datenschutz or agent.privacy_forced():
+                self.session.set_privacy()
+        elif neuer_auftrag and getattr(self.session, "cloud_engine", None) == "sonnet" and os.environ.get("HV_CLOUD_ENGINE") != "sonnet":
+            # Sonnet was only the fallback for the last task: the new one starts with Luna again
+            privacy = self.session.datenschutz_aktiv()
+            self.session = self.make_session(self.log)
+            if privacy:
                 self.session.set_privacy()
         self.session.stop_event.clear()  # running is true from the first moment
         self.thread = threading.Thread(target=self._safe_send, args=(self.session, text), daemon=True)
@@ -225,7 +231,8 @@ class Handler(BaseHTTPRequestHandler):
             privacy = bool(data.get("datenschutz")) or agent.privacy_forced()
             fenster = str(data.get("fenster")).strip() if data.get("fenster") else None
             try:
-                state.send(str(data.get("text", "")).strip(), fenster=fenster or None, datenschutz=privacy)
+                state.send(str(data.get("text", "")).strip(), fenster=fenster or None, datenschutz=privacy,
+                           neuer_auftrag=data.get("neuer_auftrag") is True)
             except Exception as exc:
                 # The controlling AI only hears „sonstiges“. The class name stays in the local log, without the text.
                 print(f"Auftrag abgelehnt: {type(exc).__name__}", file=sys.stderr, flush=True)

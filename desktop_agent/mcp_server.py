@@ -244,8 +244,11 @@ class Bridge:
             if self.seen is None:
                 self.seen = self._state(None)["total"]  # report from this task on, not older history
             body = {"text": args["text"]}
-            if name == "computer_auftrag" and args.get("fenster"):
-                body["fenster"] = args["fenster"]
+            if name == "computer_auftrag":
+                if args.get("fenster"):
+                    body["fenster"] = args["fenster"]
+                else:
+                    body["neuer_auftrag"] = True
             if self.privacy:
                 body["datenschutz"] = True
             self._post("/send", body)

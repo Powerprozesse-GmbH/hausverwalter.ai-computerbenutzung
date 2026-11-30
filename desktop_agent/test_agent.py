@@ -13,10 +13,12 @@ from pathlib import Path
 import threading
 import time
 import unittest
+from functools import partial
 from types import ModuleType, SimpleNamespace
 from unittest import mock
 
 import httpx2
+import openai
 from anthropic import AnthropicBedrock, AnthropicVertex
 
 os.environ["HV_METERING_DB"] = os.path.join(tempfile.mkdtemp(), "m.sqlite")
@@ -523,23 +525,99 @@ def _pairs_valid(messages):
 
 
 class HausverwalterLoopTest(unittest.TestCase):
-    """Customer mode: Claude through api.hausverwalter.ai with the customer's key, the server bills."""
+    """Customer mode: Luna by default, Sonnet as fallback, server-side billing for both."""
 
-    def _session(self, replies, screen=None):
+    def _session(self, replies, screen=None, engine=None):
         self.requests, replies = [], iter(replies)
 
-        def handler(request):
+        def handler(request, response_type):
             self.requests.append(request)
             status, body = next(replies)
-            return httpx2.Response(status, json=body)
+            return response_type(status, json=body)
 
-        client = agent.hausverwalter_client(HV_KEY, http_client=httpx2.Client(transport=httpx2.MockTransport(handler)))
         self.screen, self.lines = screen or FakeScreen(), []
-        with mock.patch.dict(os.environ, {"HV_PROVIDER": "hausverwalter"}):
-            return agent.Session(tenant_id="kunde", screen=self.screen, client=client, log=self.lines.append)
+        # Each SDK needs requests, responses and transport from its own HTTP library.
+        luna_httpx = httpx2 if issubclass(openai.DefaultHttpxClient, httpx2.Client) else importlib.import_module("httpx")
+        luna_http = openai.DefaultHttpxClient(
+            transport=luna_httpx.MockTransport(partial(handler, response_type=luna_httpx.Response)),
+        )
+        sonnet_http = httpx2.Client(transport=httpx2.MockTransport(partial(handler, response_type=httpx2.Response)))
+        self.addCleanup(luna_http.close)
+        self.addCleanup(sonnet_http.close)
+        self.enterContext(mock.patch.object(
+            agent, "hausverwalter_luna_client", partial(agent.hausverwalter_luna_client, http_client=luna_http),
+        ))
+        self.enterContext(mock.patch.object(
+            agent, "hausverwalter_client", partial(agent.hausverwalter_client, http_client=sonnet_http),
+        ))
+        with mock.patch.object(agent, "load_api_key", return_value=HV_KEY), (
+            mock.patch.dict(os.environ, {"HV_PROVIDER": "hausverwalter"})
+        ) as env:
+            env.pop("HV_CLOUD_ENGINE", None)
+            if engine is not None:
+                env["HV_CLOUD_ENGINE"] = engine
+            return agent.Session(tenant_id="kunde", screen=self.screen, log=self.lines.append)
 
-    def test_request_shape_and_headers(self):
-        session = self._session([(200, CLICK), (200, DONE)])
+    @staticmethod
+    def _luna_reply(rid, output):
+        return 200, {"id": rid, "object": "response", "output": output,
+                     "usage": {"input_tokens": 1000, "output_tokens": 100, "total_tokens": 1100}}
+
+    @classmethod
+    def _luna_click(cls):
+        return cls._luna_reply("resp_1", [{
+            "type": "computer_call", "id": "cu_1", "call_id": "call_1", "status": "completed",
+            "actions": [{"type": "click", "button": "left", "x": 100, "y": 50}], "pending_safety_checks": [],
+        }])
+
+    def test_default_uses_responses_with_customer_headers(self):
+        session = self._session([self._luna_click(), self._luna_reply("resp_2", [])])
+        session.send("Öffne die Notizen-App")
+        self.assertEqual(len(self.requests), 2)
+        for request in self.requests:
+            self.assertEqual((request.url.host, request.url.path),
+                             ("api.hausverwalter.ai", "/api/v1/computer-use/v1/responses"))
+            self.assertEqual(request.headers["authorization"], f"Bearer {HV_KEY}")
+            self.assertEqual(request.headers["x-hv-client"], "hausverwalter-computer/0.3.0")
+            self.assertEqual(request.headers["x-hv-task-id"], session.task_id)
+        first, second = (json.loads(request.content) for request in self.requests)
+        self.assertEqual(first["model"], "gpt-5.6-luna")
+        self.assertEqual(first["tools"], [{"type": "computer"}])
+        self.assertEqual(second["previous_response_id"], "resp_1")
+        self.assertEqual(self.screen.actions, [{"action": "left_click", "coordinate": [100, 50]}])
+        self.assertIsNone(session.con)
+        self.assertEqual(session.cost_micro_usd, 2 * round((1000 * 1 + 100 * 6) * 1.1))
+
+    def test_luna_502_switches_to_sonnet_for_the_rest_of_the_task(self):
+        error = (502, {"type": "error", "error": {"type": "api_error", "message": "unavailable"}})
+        session = self._session([self._luna_click(), error, (200, DONE), (200, DONE)])
+        session.send("Öffne die Notizen-App")
+        session.send("Bestätige das Ergebnis")
+        self.assertEqual([r.url.path.rsplit("/", 1)[-1] for r in self.requests],
+                         ["responses", "responses", "messages", "messages"])
+        self.assertTrue(all(r.headers["x-hv-task-id"] == session.task_id for r in self.requests))
+        self.assertEqual(self.lines.count("Wechsle auf Claude Sonnet"), 1)
+        self.assertEqual(self.screen.actions, [{"action": "left_click", "coordinate": [100, 50]}])
+        messages = json.loads(self.requests[2].content)["messages"]
+        self.assertEqual(len(messages), 1)
+        recap, shot, *_ = messages[0]["content"]
+        self.assertIn("Öffne die Notizen-App", recap["text"])
+        self.assertIn("100,50", recap["text"].replace(" ", ""))
+        self.assertEqual(shot["source"]["data"], "aW1n")
+        self.assertIn("KI: Fertig.", self.lines)
+
+    def test_luna_402_never_switches_to_sonnet(self):
+        for body in (BUDGET_ERROR, BUDGET_ERROR["error"]):
+            with self.subTest(body=body):
+                session = self._session([(402, body)])
+                session.send("Öffne die Notizen-App")
+                self.assertEqual(len(self.requests), 1)
+                self.assertEqual(session.cloud_engine, "luna")
+                self.assertEqual(session.fehlerart, "guthaben")
+                self.assertEqual(self.lines, [agent.PROBLEM + "KI-Credits aufgebraucht"])
+
+    def test_sonnet_override_uses_messages_with_customer_headers(self):
+        session = self._session([(200, CLICK), (200, DONE)], engine="sonnet")
         session.send("Öffne die Notizen-App")
         self.assertEqual(self.screen.actions, [{"action": "left_click", "coordinate": [100, 50]}])
         request = self.requests[0]
@@ -561,7 +639,7 @@ class HausverwalterLoopTest(unittest.TestCase):
         self.assertIn("KI: Fertig.", self.lines)
 
     def test_budget_exhausted_stops_cleanly(self):
-        session = self._session([(200, CLICK), (402, BUDGET_ERROR)])
+        session = self._session([(200, CLICK), (402, BUDGET_ERROR)], engine="sonnet")
         session.send("Öffne die Notizen-App")
         self.assertEqual(len(self.requests), 2)  # no retry, no further call
         self.assertEqual(self.lines[-1], agent.PROBLEM + "KI-Credits aufgebraucht")
@@ -572,12 +650,12 @@ class HausverwalterLoopTest(unittest.TestCase):
         for status, kind, line in cases:
             with self.subTest(status=status):
                 error = (status, {"type": "error", "error": {"type": kind, "message": "egal"}})
-                session = self._session([error] * 3)
+                session = self._session([error] * 3, engine="sonnet")
                 session.send("Irgendwas")
                 self.assertEqual(self.lines[-1], agent.PROBLEM + line)
 
     def test_invalid_key(self):
-        session = self._session([(401, {"type": "error", "error": {"type": "authentication_error", "message": "invalid key"}})])
+        session = self._session([(401, {"type": "error", "error": {"type": "authentication_error", "message": "invalid key"}})], engine="sonnet")
         session.send("Irgendwas")
         self.assertEqual(self.lines[-1], agent.PROBLEM + agent.KEY_INVALID)
         self.assertNotIn(HV_KEY, "\n".join(self.lines))
@@ -586,13 +664,16 @@ class HausverwalterLoopTest(unittest.TestCase):
         store = {}
         fake = ModuleType("keyring")
         fake.get_password = lambda service, account: store.get((service, account))
-        with mock.patch.dict(sys.modules, {"keyring": fake}), mock.patch.dict(os.environ, {"HV_PROVIDER": "hausverwalter"}):
+        with mock.patch.dict(sys.modules, {"keyring": fake}), mock.patch.dict(os.environ, {"HV_PROVIDER": "hausverwalter"}) as env:
+            env.pop("HV_CLOUD_ENGINE", None)
+            env.pop("HV_API_KEY_FILE", None)
             with self.assertRaises(agent.MissingKey):
                 agent.Session(tenant_id="kunde", screen=FakeScreen())
             store[("hausverwalter-computer", "api-key")] = HV_KEY
             session = agent.Session(tenant_id="kunde", screen=FakeScreen())
-        self.assertEqual(session.client.auth_token, HV_KEY)
-        self.assertEqual(str(session.client.base_url).rstrip("/"), agent.HV_API_BASE)
+        self.assertIsInstance(session.client, openai.OpenAI)
+        self.assertEqual(session.client.api_key, HV_KEY)
+        self.assertEqual(str(session.client.base_url).rstrip("/"), agent.HV_API_BASE.rstrip("/") + "/v1")
 
 
 class _Blocking:
