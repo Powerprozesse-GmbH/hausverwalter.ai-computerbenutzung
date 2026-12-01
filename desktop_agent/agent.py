@@ -632,9 +632,11 @@ class Session:
             except openai.APIStatusError as exc:
                 if self.provider != "hausverwalter":
                     raise
-                if exc.status_code < 500 and self._account_problem(exc):
+                status = exc.status_code
+                upstream_throttled = status == 429 and _error_type(exc) != "rate_limit_error"
+                if status < 500 and not upstream_throttled and self._account_problem(exc):
                     return
-                if exc.status_code in (400, 408) or exc.status_code >= 500:
+                if upstream_throttled or status in (400, 408) or status >= 500:
                     self._fallback_to_sonnet()
                     return
                 raise

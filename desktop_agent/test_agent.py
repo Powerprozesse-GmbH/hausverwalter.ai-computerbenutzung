@@ -606,6 +606,26 @@ class HausverwalterLoopTest(unittest.TestCase):
         self.assertEqual(shot["source"]["data"], "aW1n")
         self.assertIn("KI: Fertig.", self.lines)
 
+    def test_luna_upstream_throttling_switches_to_sonnet(self):
+        cases = [(429, "overloaded_error"), (429, "rate_limit_exceeded"), (429, None), (503, "overloaded_error")]
+        for status, error_type in cases:
+            with self.subTest(status=status, error_type=error_type):
+                error = {"message": "Azure unavailable"}
+                if error_type is not None:
+                    error["type"] = error_type
+                session = self._session([(status, {"type": "error", "error": error}), (200, DONE)])
+                session.send("Öffne die Notizen-App")
+                self.assertEqual([r.url.path.rsplit("/", 1)[-1] for r in self.requests], ["responses", "messages"])
+                self.assertEqual(self.lines, ["Wechsle auf Claude Sonnet", "KI: Fertig."])
+
+    def test_luna_org_rate_limit_never_switches_to_sonnet(self):
+        error = {"type": "error", "error": {"type": "rate_limit_error", "message": "org limit"}}
+        session = self._session([(429, error)])
+        session.send("Öffne die Notizen-App")
+        self.assertEqual(len(self.requests), 1)
+        self.assertEqual(session.cloud_engine, "luna")
+        self.assertEqual(self.lines, [agent.PROBLEM + agent.TOO_MANY_CALLS])
+
     def test_luna_402_never_switches_to_sonnet(self):
         for body in (BUDGET_ERROR, BUDGET_ERROR["error"]):
             with self.subTest(body=body):
