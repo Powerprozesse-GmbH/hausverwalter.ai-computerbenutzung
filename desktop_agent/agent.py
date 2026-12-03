@@ -946,7 +946,8 @@ def ensure_tenant(con, tenant_id: str, budget_usd: float) -> None:
 
 def hausverwalter_client(key: str, http_client: Any = None) -> anthropic.Anthropic:
     """Anthropic SDK against the hausverwalter.ai API: the customer's key as Bearer token, our client header on every call."""
-    return anthropic.Anthropic(base_url=HV_API_BASE, auth_token=key, default_headers={"X-HV-Client": CLIENT_HEADER}, http_client=http_client)
+    # Bedrock throttles in bursts (ThrottlingException): SDK default of 2 retries ends tasks mid-run.
+    return anthropic.Anthropic(base_url=HV_API_BASE, auth_token=key, default_headers={"X-HV-Client": CLIENT_HEADER}, http_client=http_client, max_retries=8)
 
 
 def _make_client(provider: str) -> Any:
