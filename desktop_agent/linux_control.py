@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import io
+import os
 import subprocess
 import tempfile
 import time
@@ -21,6 +22,23 @@ GLIDE_STEPS = 16
 JPEG_QUALITY = 70
 MAX_TEXTS = 200
 TYPE_DELAY_MS = "0"
+# Remote sessions can send key positions instead of characters. Paste layout-sensitive
+# text through the clipboard and type secrets character by character.
+PASTE_SAFE = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 ")
+PASTE_WAIT_SECONDS = 1.2
+# Match the X keyboard layout to the remote host when it differs from the US default.
+KEYBOARD = (os.environ.get("HV_TASTATUR") or "us").strip().lower()
+XDO_ENV = {**os.environ, "LC_ALL": "C.UTF-8", "LANG": "C.UTF-8"}  # else xdotool drops ä ö ü € (multi-byte)
+RIGHT_ALT_KEYCODE = "108"  # AltGr; xdotool's own ISO_Level3_Shift does not reach Windows
+ALTGR_DE = {"{": "7", "[": "8", "]": "9", "}": "0", "\\": "ssharp", "~": "plus", "@": "q", "\u20ac": "e",
+            "|": "less", "\u00b2": "2", "\u00b3": "3", "\u00b5": "m"}
+DEAD_DE = {"^": ("dead_circumflex", "space"), "\u00b4": ("dead_acute", "space"), "`": ("dead_grave", "space")}
+
+
+def needs_paste(text: str) -> bool:
+    """True when the text holds a sign the remote keyboard layout may turn into another one."""
+    return any(char not in PASTE_SAFE and char != "\n" for char in text)
+
 
 KEY_MAP = {
     "return": "Return", "enter": "Return", "kp_enter": "KP_Enter", "tab": "Tab", "space": "space",
@@ -129,6 +147,8 @@ class LinuxScreen:
         self.last_click: tuple[float, float, float] | None = None
         self.last_texts: list[tuple[str, int, int]] = []
         self.stop_event = None
+        if KEYBOARD != "us":
+            subprocess.run(["setxkbmap", KEYBOARD], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
 
     def screenshot(self) -> str:
         """Base64 JPEG in the model's coordinate space; also reads texts into last_texts."""
@@ -157,7 +177,7 @@ class LinuxScreen:
         elif name == "scroll":
             self._scroll(action)
         elif name == "type":
-            self._type(action["text"])
+            self._type(action["text"], secret=bool(action.get("secret")))
         elif name == "key":
             for _ in range(int(action.get("repeat", 1) or 1)):
                 self._key(action["text"])
@@ -194,7 +214,7 @@ class LinuxScreen:
     def _xdo(self, *args: str) -> str:
         """One xdotool call. The error text never contains the arguments (they can be a secret)."""
         try:
-            result = subprocess.run(["xdotool", *args], check=True, capture_output=True, text=True)
+            result = subprocess.run(["xdotool", *args], check=True, capture_output=True, text=True, env=XDO_ENV)
         except (OSError, subprocess.CalledProcessError):
             raise RuntimeError("xdotool konnte die Eingabe nicht ausführen.") from None
         return result.stdout
@@ -245,14 +265,48 @@ class LinuxScreen:
         button = {"up": "4", "down": "5", "left": "6", "right": "7"}[action["scroll_direction"]]
         self._xdo("click", "--repeat", str(amount), button)
 
-    def _type(self, text: str) -> None:
+    def _type(self, text: str, secret: bool = False) -> None:
+        if not secret and needs_paste(text):
+            for i, line in enumerate(text.split("\n")):
+                self._check_stop()
+                if i:
+                    self._xdo("key", "--", self._key_name("return"))
+                if line:
+                    self._paste(line)
+            return
+        if secret:
+            time.sleep(0.4)  # field focus after the click must arrive first, else the first signs get lost
         for char in text:
             self._check_stop()
             if char == "\n":
                 self._xdo("key", "--", self._key_name("return"))
                 continue
-            self._xdo("type", "--delay", TYPE_DELAY_MS, "--", char)
+            if KEYBOARD == "de" and char in ALTGR_DE:
+                self._xdo("keydown", RIGHT_ALT_KEYCODE)
+                try:
+                    time.sleep(0.05)
+                    self._check_stop()
+                    self._xdo("key", ALTGR_DE[char])
+                    time.sleep(0.05)
+                finally:
+                    self._xdo("keyup", RIGHT_ALT_KEYCODE)
+            elif KEYBOARD == "de" and char in DEAD_DE:
+                self._xdo("key", "--", *DEAD_DE[char])
+            else:
+                self._xdo("type", "--delay", TYPE_DELAY_MS, "--", char)
             time.sleep(0.01)
+
+    def _paste(self, text: str) -> None:
+        """Puts text on the clipboard (the remote session syncs it), then Ctrl+V. Never in an error text."""
+        try:
+            subprocess.run(["xclip", "-selection", "clipboard", "-t", "UTF8_STRING", "-i"], input=text.encode("utf-8"), check=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            raise RuntimeError("Zwischenablage konnte nicht gesetzt werden.") from None
+        time.sleep(PASTE_WAIT_SECONDS)
+        self._check_stop()
+        self._xdo("key", "--", "ctrl+v")
+        time.sleep(0.3)
 
     def _key(self, combo: str) -> None:
         for part in combo.split():

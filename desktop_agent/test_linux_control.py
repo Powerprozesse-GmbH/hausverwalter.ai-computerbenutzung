@@ -43,6 +43,36 @@ class TesseractTest(unittest.TestCase):
 
 
 class XdotoolTest(unittest.TestCase):
+    def test_german_clipboard_and_secret_typing(self):
+        run = mock.Mock(return_value=SimpleNamespace(stdout=""))
+        with mock.patch.object(linux_control, "KEYBOARD", "de"), \
+                mock.patch.object(linux_control, "_display_size", return_value=(1280, 800)), \
+                mock.patch.object(linux_control.subprocess, "run", run), \
+                mock.patch.object(linux_control.time, "sleep") as sleep:
+            screen = linux_control.LinuxScreen()
+            self.assertEqual(run.call_args.args[0], ["setxkbmap", "de"])
+            run.reset_mock()
+            screen.run({"action": "type", "text": "a|\n€"}, look=False)
+            calls = run.call_args_list
+            self.assertEqual([call.args[0][:2] for call in calls],
+                             [["xclip", "-selection"], ["xdotool", "key"], ["xdotool", "key"],
+                              ["xclip", "-selection"], ["xdotool", "key"]])
+            self.assertEqual(calls[0].kwargs["input"], b"a|")
+            self.assertEqual(calls[1].args[0][-1], "ctrl+v")
+            self.assertEqual(calls[2].args[0][-1], "Return")
+            self.assertEqual(calls[3].kwargs["input"], "€".encode())
+            self.assertEqual(calls[4].kwargs["env"]["LC_ALL"], "C.UTF-8")
+            run.reset_mock()
+            sleep.reset_mock()
+            screen.run({"action": "type", "text": "@^", "secret": True}, look=False)
+            self.assertEqual(sleep.call_args_list[0], mock.call(0.4))
+            self.assertEqual([call.args[0] for call in run.call_args_list], [
+                ["xdotool", "keydown", "108"],
+                ["xdotool", "key", "q"],
+                ["xdotool", "keyup", "108"],
+                ["xdotool", "key", "--", "dead_circumflex", "space"],
+            ])
+
     def test_click_type_key_and_scroll(self):
         calls = []
 

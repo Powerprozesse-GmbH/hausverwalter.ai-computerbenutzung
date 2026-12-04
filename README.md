@@ -7,7 +7,7 @@ Sie sehen jeden Schritt: Ein roter Rahmen leuchtet am Bildschirmrand, oben steht
 Für Mac und Windows. Teil von [hausverwalter.ai](https://hausverwalter.ai).
 ## Was er macht
 
-- Er macht ein Bildschirmfoto, Claude (die KI von Anthropic) entscheidet den nächsten Schritt, dann bewegt er Maus und Tastatur.
+- Er macht ein Bildschirmfoto. GPT-5.6 Luna entscheidet über den nächsten Schritt, dann bewegt der Assistent Maus und Tastatur.
 - Texte auf dem Bildschirm erkennt er direkt auf Ihrem Computer (Apple Vision bzw. Windows-Texterkennung), damit jeder Klick genau sitzt.
 - Er arbeitet selbstständig, auch an langen Aufgaben über Stunden. Er fragt nur vor Schritten, die sich nicht rückgängig machen lassen (senden, löschen, bezahlen, abschicken, überschreiben), und wenn Zugangsdaten fehlen.
 - Passwörter, PINs und Bankdaten gibt er nie selbst ein.
@@ -15,8 +15,8 @@ Für Mac und Windows. Teil von [hausverwalter.ai](https://hausverwalter.ai).
 
 ## Datenschutz (DSGVO)
 
-- **Wohin gehen die Bildschirmfotos?** Nur zu Claude, über hausverwalter.ai und AWS Bedrock in Frankfurt (EU-Profil von AWS: Verarbeitung nur in Rechenzentren in der EU).
-- **Was wird gespeichert?** Nichts: keine Bildschirmfotos, keine erkannten Texte. Auf Ihrem Computer liegen sie nur im Arbeitsspeicher (auf dem Mac kurz als temporäre Datei, die sofort gelöscht wird). hausverwalter.ai zählt nur die Aufrufe für die Abrechnung, ohne Inhalte. AWS Bedrock speichert Anfragen nicht und nutzt sie nicht zum Training.
+- **Wohin gehen die Bildschirmfotos?** Über hausverwalter.ai an GPT-5.6 Luna in der EU.
+- **Was wird auf Ihrem Computer gespeichert?** Bildschirmfotos und erkannte Texte bleiben im Arbeitsspeicher. Auf dem Mac kann kurz eine temporäre Datei entstehen, die sofort gelöscht wird. hausverwalter.ai erfasst den Verbrauch für die Abrechnung.
 - **Ihr API-Schlüssel** liegt im Schlüsselspeicher des Betriebssystems (Mac: Schlüsselbund, Windows: Anmeldeinformationsverwaltung), nie in einer Datei.
 - **Das Bedienfenster** ist nur auf diesem Computer erreichbar (127.0.0.1) und bei jedem Start mit einem neuen Zugangscode geschützt, den nur Ihr Benutzerkonto lesen kann. Webseiten und andere Benutzer können den Assistenten nicht steuern.
 - **Kein Tracking:** Mitgeschickt werden nur die Programmversion und eine zufällige Auftragsnummer. Auf Ihrem Computer zählt er nur, wie viele Fehler es gab, ohne Inhalt.
@@ -66,8 +66,8 @@ Zum Aktualisieren den Befehl einfach noch einmal ausführen. Der Schlüssel blei
 
 ## Kosten
 
-- Abgerechnet wird über Ihr KI-Guthaben in hausverwalter.ai, als Posten **„Computer-Bedienung (Claude Sonnet über AWS Bedrock, Frankfurt)“**.
-- Im Bedienfenster sehen Sie eine Schätzung (Tokens und ungefähre Kosten). Maßgeblich ist die Abrechnung in hausverwalter.ai.
+- Die Computer-Bedienung wird über Ihr KI-Guthaben in hausverwalter.ai abgerechnet.
+- Im Bedienfenster sehen Sie die Tokenzahl und eine Kostenschätzung zum Listenpreis von GPT-5.6 Luna. Maßgeblich ist die Abrechnung in hausverwalter.ai.
 - Ist das Guthaben leer, meldet er „KI-Guthaben aufgebraucht – in hausverwalter.ai aufladen.“ und hält an.
 
 ## Für KI-Agenten (MCP)
