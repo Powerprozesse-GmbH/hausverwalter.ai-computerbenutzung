@@ -113,6 +113,7 @@ class AzureLoopTest(unittest.TestCase):
         first, second = self.requests
         self.assertEqual(first["tools"], [{"type": "computer"}])
         self.assertEqual(first["model"], "gpt-5.6-luna")
+        self.assertNotIn("max_output_tokens", first)  # Luna reasons inside the output budget: no cap here
         self.assertIsNone(first["previous_response_id"])
         self.assertEqual(first["input"][0]["content"][1]["type"], "input_image")
         self.assertEqual(second["previous_response_id"], "resp_1")
@@ -150,15 +151,48 @@ class AzureLoopTest(unittest.TestCase):
 
     def test_long_chain_restarts_with_recap(self):
         click = lambda n: _response(f"resp_{n}", [_computer_call(f"call_{n}", [{"type": "click", "button": "left", "x": n, "y": n}])])
-        replies = [click(n) for n in range(1, agent.AZURE_CHAIN_CALLS + 1)] + [_response("resp_last", [_message("Fertig.")])]
+        replies = [click(n) for n in range(1, 4)] + [_response("resp_last", [_message("Fertig.")])]
         session = self._session(replies)
         session.send("Viele Klicks")
-        restart = self.requests[agent.AZURE_CHAIN_CALLS]
-        self.assertIsNone(restart["previous_response_id"])
+        self.assertEqual([request["previous_response_id"] for request in self.requests], [None, "resp_1", "resp_2", None])
+        restart = self.requests[3]
         recap = restart["input"][0]["content"][0]["text"]
         self.assertIn("Viele Klicks", recap)
-        self.assertIn("left_click bei [8, 8]", recap)
+        self.assertIn("left_click bei [3, 3]", recap)
         self.assertEqual(restart["input"][0]["content"][1]["type"], "input_image")
+
+    def test_timing_writes_one_record_per_call_without_contents(self):
+        response = _response("resp_1", [_computer_call("call_1", [CLICK_ACTION])])
+        response.usage.input_tokens_details = SimpleNamespace(cached_tokens=200)
+        session = self._session([response, _response("resp_2", [_message("Fertig.")])])
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp, "protocol")
+            with mock.patch.dict(os.environ, {"HV_PROTOKOLL_DIR": str(folder)}):
+                session.send("Privater Auftrag")
+            protocol = (folder / "schritte.jsonl").read_text(encoding="utf-8")
+        first, second = (json.loads(line) for line in protocol.splitlines())
+        self.assertEqual([first["step"], second["step"]], [1, 2])
+        self.assertEqual((first["task_id"], first["provider"]), (session.task_id, "azure"))
+        self.assertEqual((first["images"], second["images"]), (1, 1))
+        self.assertEqual((first["input_tokens"], first["output_tokens"], first["cache_read_input_tokens"]), (1000, 100, 200))
+        self.assertIsInstance(first["model_ms"], int)
+        self.assertIsInstance(first["action_ms"], int)
+        self.assertEqual(second["action_ms"], 0)
+        self.assertNotIn("Privater Auftrag", protocol)
+        self.assertNotIn("aW1n", protocol)
+
+    def test_prompt_picks_up_new_secret_placeholders(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            secret_path = Path(tmp, "secrets.env")
+            with mock.patch.dict(os.environ, {"HV_GEHEIM_DATEI": str(secret_path)}):
+                session = self._session([_response("resp_1", [_message("Fertig.")])])
+                self.assertNotIn("{{LATE_SECRET}}", session.system)
+                secret_path.write_text("LATE_SECRET=maus-geheim\n", encoding="utf-8")
+                session.send("Auftrag")
+        instructions = self.requests[0]["instructions"]
+        self.assertIn("{{LATE_SECRET}}", instructions)
+        self.assertNotIn("maus-geheim", instructions)
+        self.assertIn("höchstens zweimal", instructions)
 
     def test_second_message_starts_new_chain_with_image(self):
         session = self._session([_response("resp_1", [_message("Fertig.")]), _response("resp_2", [_message("Auch fertig.")])])
@@ -550,6 +584,7 @@ class PlaceholderTest(unittest.TestCase):
                 blob += (protocol / "protokoll.log").read_text(encoding="utf-8")
             self.assertEqual(errors, [])
             self.assertEqual(screen.actions[-1]["text"], f"login {secret}")
+            self.assertTrue(screen.actions[-1]["secret"])
             self.assertFalse(screen.last_look)
             self.assertEqual(call.actions[0]["text"], "login {{TV_PASS}}")
             self.assertNotIn(secret, blob)

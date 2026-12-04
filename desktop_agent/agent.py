@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import io
+import json
 import os
 import queue
 import re
@@ -17,6 +18,8 @@ import sys
 import threading
 import time
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -52,6 +55,7 @@ OPENAI_KEYS = {
 }
 SCROLL_PX_PER_LINE = 50
 EFFORT = os.environ.get("HV_EFFORT", "low")  # low = fastest answers; medium thinks longer per step
+KEEP_SCREENSHOTS = 3
 AZURE_CHAIN_CALLS = 8  # start a fresh chain with a short recap
 RECAP_ACTIONS = 30
 RECAP_REPLIES = 3
@@ -77,6 +81,7 @@ SYSTEM_RULES = """- Arbeite selbstständig, bis der Auftrag ganz erledigt ist. F
 - Arbeite in kleinen Schritten und prüfe den Bildschirm nach jedem Schritt. Mach mehrere sichere Aktionen in einem Zug (z. B. klicken, tippen, Enter), wenn du dir sicher bist; prüfe erst danach den Bildschirm.
 - Zu jedem Bildschirmfoto bekommst du eine Liste erkannter Texte mit ihrer Mitte (x,y) im Bild. Willst du auf einen Text klicken, nimm genau diese Koordinaten statt sie zu schätzen.
 - Bei langen Aufgaben wird der Verlauf ab und zu durch eine Zusammenfassung ersetzt. Mach dann einfach ab dem aktuellen Bildschirm weiter.
+- Drucke beim Kunden nur, wenn der Ausdruck Daten für den Auftrag liefert, und höchstens zweimal.
 - Antworte dem Nutzer kurz und auf Deutsch."""
 USER_NOTE = "Nachricht vom Nutzer: {}"
 PRIVACY_RULE = (
@@ -310,6 +315,31 @@ class MissingKey(RuntimeError):
     pass
 
 
+def _image_count(value: Any) -> int:
+    if isinstance(value, list):
+        return sum(_image_count(item) for item in value)
+    if isinstance(value, dict):
+        if value.get("type") in ("image", "image_url", "input_image", "computer_screenshot"):
+            return 1
+        return sum(_image_count(item) for item in value.values())
+    return 0
+
+
+@dataclass
+class StepTiming:
+    model_ms: int | None = None
+    action_ms: int = 0
+    usage: Any = None
+
+    @contextmanager
+    def measure(self, phase: str) -> Iterator[None]:
+        started = time.monotonic()
+        try:
+            yield
+        finally:
+            setattr(self, phase, round((time.monotonic() - started) * 1000))
+
+
 @dataclass
 class Session:
     tenant_id: str
@@ -326,9 +356,11 @@ class Session:
     tokens_out: int = 0
     error_count: int = 0  # anonymous counter, the only thing kept about errors
     provider: str = field(default_factory=lambda: os.environ.get("HV_PROVIDER", "hausverwalter"))
+    step_number: int = 0
     previous_response_id: str | None = None  # server-side history
     open_calls: list[Any] = field(default_factory=list)  # computer calls not answered yet (stop, safety check)
     chain_calls: int = 0  # calls in the current previous_response_id chain
+    chain_images: int = 0
     asked: list[str] = field(default_factory=list)  # what the user asked (task + later messages), for the recap
     done: list[str] = field(default_factory=list)  # actions so far, for the recap
     said: list[str] = field(default_factory=list)  # the model's last texts, for the recap
@@ -405,6 +437,7 @@ class Session:
         self.pause_event.clear()
         self.fehlerart = "keine"
         self.notice = ""
+        self._compose_system()  # refresh placeholder names added since the last turn
         self.asked.append(text)
         shot = self._grab()
         texts = _texts_block(self.screen)
@@ -418,78 +451,85 @@ class Session:
             self._run_azure([*items, _user_input(text_parts)])
         else:
             # A user image is accepted at the start of a chain.
-            self.previous_response_id, self.chain_calls = None, 0
-            self._run_azure([_user_input([self._recap() if len(self.asked) > 1 else text], shot, texts)])
+            self._run_azure(self._start_chain([self._recap() if len(self.asked) > 1 else text], shot, texts))
+
+    def _start_chain(self, texts: list[str], shot: str, screen_texts: str | None) -> list[dict[str, Any]]:
+        self.previous_response_id, self.chain_calls, self.chain_images = None, 0, 0
+        return [_user_input(texts, shot, screen_texts)]
 
     def _run_azure(self, items: list[dict[str, Any]]) -> None:
         headers = {"extra_headers": {"X-HV-Task-Id": self.task_id}} if self.provider == "hausverwalter" else {}
         for _ in range(MAX_STEPS):
             if not self._may_call():
                 return
-            request = {
-                "model": AZURE_MODEL,
-                "instructions": self.system,
-                "tools": [{"type": "computer"}],
-                "reasoning": {"effort": EFFORT},
-                "input": items,
-                "previous_response_id": self.previous_response_id,
-            }
-            try:
-                response = self._call(lambda: self.client.responses.create(**request, **headers))
-            except Stopped:
-                return  # the chain stays at the last answered response; the next message starts a fresh one
-            except APIStatusError as exc:
-                self._account_problem(exc)
-                return
-            except APIConnectionError:
-                message = NO_CONNECTION if self.provider == "hausverwalter" else AZURE_NO_CONNECTION
-                self._problem(message, "verbindung")
-                return
-            except OpenAIError:
-                self._problem(LUNA_FAILED)
-                return
-            if response.usage is not None:
-                self._meter(response.usage)
-            if response.status in ("failed", "incomplete", "cancelled"):
-                self._problem(LUNA_FAILED)
-                return
-            self.previous_response_id = response.id
-            self.chain_calls += 1
-            for item in response.output:
-                if item.type == "message":
-                    text = "".join(part.text for part in item.content if part.type == "output_text").strip()
-                    if any(part.type == "refusal" for part in item.content):
-                        self._problem(LUNA_FAILED)
-                        return
-                    if text:
-                        self._say(text)
-            calls = [item for item in response.output if item.type == "computer_call"]
-            if not calls:
-                if not self._drain_inbox():
-                    return  # finished or waiting for the user's answer
-                shot = self._grab()
-                self.previous_response_id, self.chain_calls = None, 0  # user image only at chain start
-                items = [_user_input([self._recap()], shot, _texts_block(self.screen))]
-                continue
-            if any(call.pending_safety_checks for call in calls):
-                checks = "; ".join(check.message for call in calls for check in call.pending_safety_checks or [])
-                self.log(f"Sicherheitsprüfung: {checks} Zum Weitermachen antworten.")
-                self.open_calls = calls
-                return
-            errors = [error for call in calls for error in self._run_actions(call)]
-            if self.stop_event.is_set():
-                self.open_calls = calls  # the next message answers them with the current screen
-                return
-            shot, texts = self._grab(), _texts_block(self.screen)
-            extra = [*(f"Aktion fehlgeschlagen: {e}" for e in errors), *self._drain_inbox()]
-            if self.chain_calls >= AZURE_CHAIN_CALLS:
-                # the server would resend every old screenshot: start a fresh chain with a short recap instead
-                self.previous_response_id, self.chain_calls = None, 0
-                items = [_user_input([self._recap(), *extra], shot, texts)]
-                continue
-            items = [_call_output(call, shot) for call in calls]
-            if extra or texts:
-                items.append(_user_input([*extra, *([texts] if texts else [])]))
+            images = _image_count(items)
+            with self._timed_step(images) as step:
+                request = {
+                    "model": AZURE_MODEL,
+                    "instructions": self.system,
+                    "tools": [{"type": "computer"}],
+                    "reasoning": {"effort": EFFORT},
+                    "input": items,
+                    "previous_response_id": self.previous_response_id,
+                }
+                try:
+                    with step.measure("model_ms"):
+                        response = self._call(lambda: self.client.responses.create(**request, **headers))
+                except Stopped:
+                    return  # the chain stays at the last answered response; the next message starts a fresh one
+                except APIStatusError as exc:
+                    self._account_problem(exc)
+                    return
+                except APIConnectionError:
+                    message = NO_CONNECTION if self.provider == "hausverwalter" else AZURE_NO_CONNECTION
+                    self._problem(message, "verbindung")
+                    return
+                except OpenAIError:
+                    self._problem(LUNA_FAILED)
+                    return
+                step.usage = response.usage
+                if step.usage is not None:
+                    self._meter(step.usage)
+                if response.status in ("failed", "incomplete", "cancelled"):
+                    self._problem(LUNA_FAILED)
+                    return
+                self.previous_response_id = response.id
+                self.chain_calls += 1
+                self.chain_images += images
+                for item in response.output:
+                    if item.type == "message":
+                        text = "".join(part.text for part in item.content if part.type == "output_text").strip()
+                        if any(part.type == "refusal" for part in item.content):
+                            self._problem(LUNA_FAILED)
+                            return
+                        if text:
+                            self._say(text)
+                calls = [item for item in response.output if item.type == "computer_call"]
+                if not calls:
+                    if not self._drain_inbox():
+                        return  # finished or waiting for the user's answer
+                    shot = self._grab()
+                    items = self._start_chain([self._recap()], shot, _texts_block(self.screen))
+                    continue
+                if any(call.pending_safety_checks for call in calls):
+                    checks = "; ".join(check.message for call in calls for check in call.pending_safety_checks or [])
+                    self.log(f"Sicherheitsprüfung: {checks} Zum Weitermachen antworten.")
+                    self.open_calls = calls
+                    return
+                with step.measure("action_ms"):
+                    errors = [error for call in calls for error in self._run_actions(call)]
+                if self.stop_event.is_set():
+                    self.open_calls = calls  # the next message answers them with the current screen
+                    return
+                shot, texts = self._grab(), _texts_block(self.screen)
+                extra = [*(f"Aktion fehlgeschlagen: {e}" for e in errors), *self._drain_inbox()]
+                if self.chain_calls >= AZURE_CHAIN_CALLS or self.chain_images + len(calls) > KEEP_SCREENSHOTS:
+                    # The server retains every image in a chain.
+                    items = self._start_chain([self._recap(), *extra], shot, texts)
+                    continue
+                items = [_call_output(call, shot) for call in calls]
+                if extra or texts:
+                    items.append(_user_input([*extra, *([texts] if texts else [])]))
         self._halt_steps()
 
     def _may_call(self) -> bool:
@@ -502,6 +542,44 @@ class Session:
             self.log("Budget aufgebraucht. Zugriff gesperrt.")
             return False
         return True
+
+    @contextmanager
+    def _timed_step(self, images: int) -> Iterator[StepTiming]:
+        step = StepTiming()
+        directory = os.environ.get("HV_PROTOKOLL_DIR")
+        if not directory:
+            yield step
+            return
+        self.step_number += 1
+        try:
+            yield step
+        finally:
+            usage = step.usage
+            details = getattr(usage, "input_tokens_details", None)
+            event = {
+                "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "task_id": self.task_id,
+                "step": self.step_number,
+                "provider": self.provider,
+                "model_ms": step.model_ms,
+                "action_ms": step.action_ms,
+                "images": images,
+                "input_tokens": getattr(usage, "input_tokens", None),
+                "output_tokens": getattr(usage, "output_tokens", None),
+                "cache_write_input_tokens": None,
+                "cache_read_input_tokens": getattr(details, "cached_tokens", None),
+            }
+            try:
+                folder = Path(directory)
+                folder.mkdir(parents=True, exist_ok=True)
+                flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+                fd = os.open(folder / "schritte.jsonl", flags, 0o600)
+                try:
+                    os.write(fd, (json.dumps(event, separators=(",", ":")) + "\n").encode())
+                finally:
+                    os.close(fd)
+            except OSError:
+                print("Schrittprotokoll konnte nicht geschrieben werden.", file=sys.stderr)
 
     def _call(self, create: Callable[[], Any]) -> Any:
         """Runs one model call in a helper thread and waits for it or for Stopp. An abandoned call
@@ -584,7 +662,7 @@ class Session:
             return action
         text = apply_placeholder(action["text"])
         self.hide_secrets = True
-        return {**action, "text": text}
+        return {**action, "text": text, "secret": True}
 
     def _cover(self, shot: str | None) -> str | None:
         """After a secret was typed, later pictures and their text list hide the value."""
@@ -685,7 +763,12 @@ def _make_client(provider: str) -> OpenAI:
 
 def _azure_client() -> OpenAI:
     """Azure OpenAI v1 endpoint supplied by the internal launcher."""
-    return OpenAI(base_url=os.environ["AZURE_RESPONSES_BASE_URL"].rstrip("/"), api_key=os.environ["AZURE_API_KEY"])
+    return OpenAI(
+        base_url=os.environ["AZURE_RESPONSES_BASE_URL"].rstrip("/"),
+        api_key=os.environ["AZURE_API_KEY"],
+        timeout=60,
+        max_retries=5,
+    )
 
 
 def _error_fields(exc: APIStatusError) -> dict[str, Any]:
