@@ -186,7 +186,7 @@
     }
 
     Say "5/5 Startmen${ue}-Eintrag anlegen"
-    # The code's default provider is hausverwalter, so the shortcut needs no environment variables.
+    # The shortcut uses GPT-5.6 Luna through the default hausverwalter.ai gateway.
     $Pythonw = Join-Path $Venv "Scripts\pythonw.exe"  # no console window
     $Server = '"' + (Join-Path $App "desktop_agent\server.py") + '"'
     $HaveShortcut = $false

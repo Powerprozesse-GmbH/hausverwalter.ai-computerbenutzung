@@ -29,6 +29,7 @@ from urllib.parse import parse_qs, urlparse
 
 import agent
 import local_auth
+import metering
 
 PORT = 8765
 TENANT = os.environ.get("HV_TENANT", "intern")
@@ -38,11 +39,8 @@ STOP_JOIN_SECONDS = 10  # a stopped worker finishes its current action at most
 MAX_BODY_BYTES = 1_000_000
 # Provider comes from HV_PROVIDER (agent.Session reads it), shown in the page title.
 WHERE = {
-    "hausverwalter": "hausverwalter.ai, Claude über AWS Frankfurt",
-    "bedrock": "AWS Frankfurt",
-    "vertex": f"Google Cloud {os.environ.get('HV_GCP_REGION', 'europe-west1')}",
-    "azure": "Azure Schweden, GPT-5.6 Luna",
-    "tensorx": f"TensorX (EU), {agent.TENSORX_MODEL}",
+    "hausverwalter": "hausverwalter.ai (GPT-5.6 Luna, EU)",
+    "azure": "Azure EU, GPT-5.6 Luna",
 }
 
 PAGE = """<!doctype html><html lang="de"><head><meta charset="utf-8"><title>hausverwalter.ai Assistent</title>
@@ -306,8 +304,8 @@ def screen_for(fenster: str | None = None) -> Any:
 def make_session(log: Callable[[str], None], fenster: str | None = None) -> agent.Session:
     """Linux, else Windows, else Mac. Windows-only modules stay off the Mac and Quartz stays off Linux."""
     session = agent.Session(tenant_id=TENANT, screen=screen_for(fenster), log=log)
-    if session.con is not None:  # internal providers: local tenant budget
-        agent.ensure_tenant(session.con, TENANT, BUDGET_USD)
+    if session.con is not None:  # Azure uses a local tenant budget.
+        metering.setup_tenant(session.con, TENANT, TENANT, BUDGET_USD)
     if agent.privacy_forced():
         session.set_privacy()
     return session

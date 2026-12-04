@@ -1,32 +1,15 @@
-"""Computer-use agent loop: Claude (or another vision model) controls this Mac or Windows PC.
+"""Computer-use loop for GPT-5.6 Luna via the hausverwalter.ai gateway or Azure EU.
 
-HV_PROVIDER=hausverwalter (default, customers): Claude through the hausverwalter.ai API
-(HV_API_BASE), which forwards to Claude on AWS Bedrock (EU), checks and bills the customer's
-KI-Credits. Key from the OS key store (api_key.py). Same beta tool and loop as bedrock, plus
-the headers X-HV-Client and X-HV-Task-Id (no content). 402 budget_exhausted ends the task.
-Internal tests:
-HV_PROVIDER=bedrock: beta tool computer_20251124, action in input.action.
-HV_PROVIDER=vertex: GA computer toolset, action is the tool_use block's name.
-HV_PROVIDER=azure: GPT-5.6 Luna on Azure OpenAI (Sweden Central, EU), Responses API
-computer tool; the server keeps the history (previous_response_id), we send only new items.
-HV_PROVIDER=tensorx: any vision model on TensorX (EU, OpenAI chat completions), default
-DeepSeek V4.1 Flash, with our own `computer` function tool. It clicks well only with the
-text list (0/3 without, 3/3 with, 01.11.2026), so it suits screens with text more than icons.
-
-One conversation per session. Every model call: budget gate (local tenant budget, or the
-hausverwalter.ai server), call, metering (internal providers: same tables as
-../bedrock_computer_use.py; customers: nothing stored, only an estimate shown). The call runs
-in a helper thread, so Stopp returns at once and the abandoned answer is dropped. After
-COMPACT_AFTER_CALLS calls the conversation starts over with a recap, so runs of hours keep a
-bounded history. While a task runs the user can pause it, stop it, or send messages (inbox);
-a message reaches the model with the next tool results, or as a new turn if it had stopped.
+Both use Responses with server-side history. The gateway checks and bills customer
+credit, using the key from the OS key store. Only Azure uses the local tenant budget.
+Model calls run in a helper thread so Stopp can drop a pending answer immediately.
+Long conversations periodically start a fresh chain with a recap.
 """
 
 from __future__ import annotations
 
 import base64
 import io
-import json
 import os
 import queue
 import re
@@ -38,25 +21,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-import anthropic
-from anthropic import AnthropicBedrock, AnthropicVertex
+from openai import APIConnectionError, APIStatusError, OpenAI, OpenAIError
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-import bedrock_computer_use as metering  # noqa: E402
+import metering  # noqa: E402
 
 VERSION = "0.2.0"
-REGION = "eu-central-1"
-MODEL = os.environ.get("HV_MODEL", "eu.anthropic.claude-sonnet-5-5")
-# Model calls per message. 40 stopped a 6-document download halfway, long autonomous runs need more (01.11.2026); budget gates still apply.
 MAX_STEPS = int(os.environ.get("HV_MAX_STEPS", "400"))
-# Bedrock list prices per 1M tokens for models other than Sonnet 5.5 (metering's default).
-BEDROCK_PRICES = {"claude-sonnet-4-6": {"input": 3.00, "output": 15.00, "cache_write": 3.75, "cache_read": 0.30}}
 
-PROVIDERS = ("hausverwalter", "bedrock", "vertex", "azure", "tensorx")
+PROVIDERS = ("hausverwalter", "azure")
 HV_API_BASE = os.environ.get("HV_API_BASE", "https://api.hausverwalter.ai/api/v1/computer-use")
-HV_CLOUD_MODEL = os.environ.get("HV_CLOUD_MODEL", "claude-sonnet-4-6")  # the hausverwalter.ai server picks the Bedrock EU profile
-# Local estimate only, the server bills: Bedrock list price Sonnet 4.6, EU +10 % (metering.REGIONAL_PREMIUM).
-HV_CLOUD_PRICES = {"input": 3.00, "output": 15.00, "cache_write": 3.75, "cache_read": 0.30}
 CLIENT_HEADER = f"hausverwalter-computer/{VERSION}"
 BUDGET_EXHAUSTED = "KI-Guthaben aufgebraucht – in hausverwalter.ai aufladen."
 KEY_INVALID = "Schlüssel ungültig – bitte den hausverwalter.ai-API-Schlüssel neu einrichten."
@@ -66,41 +40,10 @@ SERVICE_DOWN = "Der KI-Dienst von hausverwalter.ai antwortet gerade nicht. Bitte
 NO_CONNECTION = "Keine Verbindung zu hausverwalter.ai. Bitte die Internetverbindung prüfen und den Auftrag noch einmal geben."
 PROBLEM = "Problem: "  # mcp_server.py reports such a line as the reason the task ended
 NO_KEY = "Kein hausverwalter.ai-API-Schlüssel gespeichert. Bitte einrichten: python api_key.py einrichten"
-TENSORX_URL = "https://api.tensorx.ai/v1"
-TENSORX_MODEL = os.environ.get("HV_TENSORX_MODEL", "deepseek/deepseek-v4.1-flash")
-# USD per 1M tokens from TensorX /v1/model/info, 01.11.2026; unknown models count like DeepSeek.
-TENSORX_PRICES = {
-    "deepseek/deepseek-v4.1-flash": {"input": 0.50, "output": 1.50},
-    "qwen/qwen3.8-27b": {"input": 0.40, "output": 2.40},
-    "qwen/qwen3.8-flash-next": {"input": 0.20, "output": 0.50},
-}
-TENSORX_PRICE_PER_MTOK = TENSORX_PRICES.get(TENSORX_MODEL, TENSORX_PRICES["deepseek/deepseek-v4.1-flash"])
-CHAT_TOOL = {
-    "type": "function",
-    "function": {
-        "name": "computer",
-        "description": "Führt eine Aktion am Bildschirm aus. Koordinaten in Pixeln des Bildschirmfotos (x nach rechts, y nach unten). "
-        "Für Klicks auf Text die Mitte aus der Liste „Erkannte Texte“ nehmen.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "action": {"type": "string", "enum": [
-                    "left_click", "double_click", "right_click", "mouse_move", "left_click_drag", "type", "key", "scroll", "wait"]},
-                "coordinate": {"type": "array", "items": {"type": "integer"}, "description": "[x, y]"},
-                "start_coordinate": {"type": "array", "items": {"type": "integer"}, "description": "Start [x, y] beim Ziehen"},
-                "text": {"type": "string", "description": "Text zum Tippen, oder Tasten wie „cmd+c“, „Return“"},
-                "scroll_direction": {"type": "string", "enum": ["up", "down", "left", "right"]},
-                "scroll_amount": {"type": "integer"},
-            },
-            "required": ["action"],
-        },
-    },
-}
-VERTEX_MODEL = "claude-sonnet-5-5"  # bare id on Vertex, no prefix
-AZURE_MODEL = os.environ.get("HV_AZURE_MODEL", "gpt-5.6-luna")  # Azure deployment name
-# USD per 1M tokens, OpenAI list price for GPT-5.6 Luna. EU Data Zone surcharge assumed like Bedrock geo (+10 %), check Azure rate card.
-AZURE_PRICE_PER_MTOK = {"input": 1.00, "output": 6.00}
-AZURE_PREMIUM = 1.10
+AZURE_MODEL = "gpt-5.6-luna"
+AZURE_KEY_INVALID = "Azure-Zugang ungültig. Bitte die Zugangsdaten prüfen."
+AZURE_NO_CONNECTION = "Keine Verbindung zum KI-Dienst in Azure. Bitte die Verbindung prüfen und den Auftrag noch einmal geben."
+LUNA_FAILED = "GPT-5.6 Luna konnte den Auftrag nicht fortsetzen."
 OPENAI_BUTTONS = {"left": "left_click", "right": "right_click", "wheel": "middle_click", "middle": "middle_click"}
 OPENAI_KEYS = {
     "enter": "return", "esc": "escape", "control": "ctrl", "option": "alt",
@@ -109,23 +52,13 @@ OPENAI_KEYS = {
 }
 SCROLL_PX_PER_LINE = 50
 EFFORT = os.environ.get("HV_EFFORT", "low")  # low = fastest answers; medium thinks longer per step
-KEEP_SCREENSHOTS = 3  # older screenshots leave the history: fewer tokens, faster calls
-AZURE_CHAIN_CALLS = 8  # azure: after this many calls start a fresh chain with a short recap
-COMPACT_AFTER_CALLS = 25  # claude + chat: then a fresh conversation with a recap, so history never grows without bound
+AZURE_CHAIN_CALLS = 8  # start a fresh chain with a short recap
 RECAP_ACTIONS = 30
 RECAP_REPLIES = 3
 RECAP_MESSAGES = 20  # the first task plus the newest messages
 KEEP_DONE = 200
 STOP_POLL_SECONDS = 0.05
 OCR_HEADER = "Erkannte Texte im Bildschirmfoto (Text @ Mitte x,y):"
-OLD_SCREENSHOT = "(älteres Bildschirmfoto entfernt)"
-OLD_TEXTS = "(ältere Textliste entfernt)"
-# Sonnet 5.5 on Google Cloud takes computer use only as this toolset: no beta, no name, no display size.
-# The screens have no zoom, so that member is switched off.
-COMPUTER_TOOLSET = {"type": "computer_toolset_20260801", "configs": {"zoom": {"enabled": False}}}
-NOT_EXECUTED = "Not executed: an earlier computer action in this turn failed."
-STOPPED = "Vom Nutzer gestoppt."
-
 SYSTEM_OS = {
     "darwin": """Du steuerst den Mac eines Mitarbeiters einer Hausverwaltung (macOS, deutsche Oberfläche).
 - Tastenkürzel mit cmd statt ctrl (z. B. „cmd+c“). Programme öffnest du über Spotlight (cmd+space) oder das Dock.""",
@@ -352,16 +285,6 @@ def redact_secrets(shot: str, screen: Any) -> str:
     return base64.b64encode(buffer.getvalue()).decode()
 
 
-def classify_problem(text: str) -> str:
-    if text in (KEY_INVALID, KEY_FORBIDDEN, NO_KEY):
-        return "zugang"
-    if text == BUDGET_EXHAUSTED or text.startswith("Budget aufgebraucht"):
-        return "guthaben"
-    if text in (NO_CONNECTION, SERVICE_DOWN, TOO_MANY_CALLS):
-        return "verbindung"
-    return "sonstiges"
-
-
 def load_api_key() -> str | None:
     """HV_API_KEY_FILE (one line, Linux without a key window) wins over the OS key store."""
     path = os.environ.get("HV_API_KEY_FILE")
@@ -393,7 +316,6 @@ class Session:
     screen: Any  # MacScreen, WinScreen or a test double with width, height, screenshot(), run()
     client: Any = None
     log: Callable[[str], None] = print
-    messages: list[dict[str, Any]] = field(default_factory=list)
     task_id: str = field(default_factory=lambda: str(uuid.uuid4()))
     stop_event: threading.Event = field(default_factory=threading.Event)
     pause_event: threading.Event = field(default_factory=threading.Event)  # set = paused
@@ -404,10 +326,9 @@ class Session:
     tokens_out: int = 0
     error_count: int = 0  # anonymous counter, the only thing kept about errors
     provider: str = field(default_factory=lambda: os.environ.get("HV_PROVIDER", "hausverwalter"))
-    calls: int = 0  # model calls in the current conversation (COMPACT_AFTER_CALLS)
-    previous_response_id: str | None = None  # azure: server-side history
-    open_calls: list[Any] = field(default_factory=list)  # azure: computer calls not answered yet (stop, safety check)
-    chain_calls: int = 0  # azure: calls in the current previous_response_id chain
+    previous_response_id: str | None = None  # server-side history
+    open_calls: list[Any] = field(default_factory=list)  # computer calls not answered yet (stop, safety check)
+    chain_calls: int = 0  # calls in the current previous_response_id chain
     asked: list[str] = field(default_factory=list)  # what the user asked (task + later messages), for the recap
     done: list[str] = field(default_factory=list)  # actions so far, for the recap
     said: list[str] = field(default_factory=list)  # the model's last texts, for the recap
@@ -448,27 +369,6 @@ class Session:
             parts.append(f"Geheimnisse tippst du nur als Platzhalter {listed}. Den Wert kennst du nicht und erfindest ihn nicht.")
         self.system = "\n".join(parts)
 
-    def model(self) -> str:
-        """Vertex: bare model id. Azure: deployment name. Bedrock: tenant's application inference profile (cost tags in AWS), else the plain EU profile."""
-        if self.provider == "hausverwalter":
-            return HV_CLOUD_MODEL
-        if self.provider == "vertex":
-            return VERTEX_MODEL
-        if self.provider == "azure":
-            return AZURE_MODEL
-        if self.provider == "tensorx":
-            return TENSORX_MODEL
-        arn = metering.get_tenant(self.con, self.tenant_id)["inference_profile_arn"]
-        return arn if arn.startswith("arn:") else MODEL
-
-    def tool(self) -> dict[str, Any]:
-        return {
-            "type": "computer_20251124",
-            "name": "computer",
-            "display_width_px": self.screen.width,
-            "display_height_px": self.screen.height,
-        }
-
     # --- user controls (called from the server's threads) ------------------------------
 
     def pause(self) -> None:
@@ -497,7 +397,8 @@ class Session:
         try:
             self._send_body(text)
         finally:
-            self._seal_notice()
+            if not self.notice:
+                self._seal_notice()
 
     def _send_body(self, text: str) -> None:
         self.stop_event.clear()
@@ -506,127 +407,60 @@ class Session:
         self.notice = ""
         self.asked.append(text)
         shot = self._grab()
-        if self.provider == "azure":
-            texts = _texts_block(self.screen)
-            if self.open_calls:
-                # calls left open by Stopp or a safety check get the current screen; sending again approves the checks
-                items = [_call_output(call, shot, acknowledge=True) for call in self.open_calls]
-                self.open_calls = []
-                self._run_azure([*items, _user_input([text, *([texts] if texts else [])])])
-            else:
-                # Azure takes a user image only at the start of a chain: new chain, recap of what happened so far
-                self.previous_response_id, self.chain_calls = None, 0
-                self._run_azure([_user_input([self._recap() if len(self.asked) > 1 else text], shot, texts)])
-            return
-        if self.provider == "tensorx":
-            if not self.messages:
-                self.messages.append({"role": "system", "content": self.system})
-            self.messages.append(_chat_look([text], shot, self.screen))
-            self._run_chat()
-            return
-        self._add_user([{"type": "text", "text": text}, *_look(shot, self.screen)])
-        self._run()
-
-    def _run(self) -> None:
-        for _ in range(MAX_STEPS):
-            if not self._may_call():
-                return
-            _prune(self.messages, KEEP_SCREENSHOTS)
-            try:
-                response = self._call(self._claude_create)
-            except Stopped:
-                return
-            except anthropic.APIStatusError as exc:
-                if self._account_problem(exc):
-                    return
-                raise
-            except anthropic.APIConnectionError:
-                if self.provider != "hausverwalter":
-                    raise
-                self._problem(NO_CONNECTION)
-                return
-            if self.provider == "hausverwalter":
-                price = HV_CLOUD_PRICES
-            else:
-                price = next((p for name, p in BEDROCK_PRICES.items() if name in self.model()), metering.PRICE_PER_MTOK)
-            self._meter(response.usage, self.model(), price)
-            self.messages.append({"role": "assistant", "content": response.content})
-            for block in response.content:
-                if block.type == "text" and block.text.strip():
-                    self._say(block.text.strip())
-            if response.stop_reason == "refusal":
-                self._set_fehlerart("sonstiges")
-                self.log("Claude hat abgelehnt.")
-                return
-            tool_uses = [b for b in response.content if b.type == "tool_use"]
-            if not tool_uses:
-                notes = self._drain_inbox()
-                if not notes:
-                    return  # finished or waiting for the user's answer
-                # the user wrote while the model was finishing: answer that as a new turn
-                self._continue([], notes, look=True)
-                continue
-            if self.provider == "vertex":
-                results = self._execute_toolset(tool_uses)
-            else:
-                results = [self._execute(tu) for tu in tool_uses]
-            self._continue(results, self._drain_inbox())
-        self._halt_steps()
-
-    def _claude_create(self) -> Any:
-        common = {"model": self.model(), "max_tokens": 8000, "system": self.system, "output_config": {"effort": EFFORT}, "messages": self.messages}
-        if self.provider == "vertex":
-            return self.client.messages.create(tools=[COMPUTER_TOOLSET], **common)
-        if self.provider == "hausverwalter":
-            headers = {"X-HV-Task-Id": self.task_id}  # the server tracks calls per task; no content
+        texts = _texts_block(self.screen)
+        if self.open_calls:
+            # Sending again answers stopped calls and acknowledges pending safety checks.
+            items = [_call_output(call, shot, acknowledge=True) for call in self.open_calls]
+            self.open_calls = []
+            text_parts = [text]
+            if texts:
+                text_parts.append(texts)
+            self._run_azure([*items, _user_input(text_parts)])
         else:
-            headers = {"X-Amzn-Bedrock-Request-Metadata": json.dumps({"tenant_id": self.tenant_id, "task_id": self.task_id})}
-        return self.client.beta.messages.create(betas=["computer-use-2025-11-24"], tools=[self.tool()], extra_headers=headers, **common)
-
-    def _continue(self, results: list[dict[str, Any]], notes: list[dict[str, Any]], look: bool = False) -> None:
-        """Next user turn: tool results, user notes, optionally a fresh look. After COMPACT_AFTER_CALLS calls a new
-        conversation with a recap instead; the old assistant turn goes with it, so no tool_result is left without its call."""
-        if self.calls < COMPACT_AFTER_CALLS or self.stop_event.is_set():
-            shot = _look(self._grab(), self.screen) if look else []
-            self.messages.append({"role": "user", "content": [*results, *notes, *shot]})
-            return
-        failed = [f"Letzte Aktion fehlgeschlagen: {r['content']}" for r in results
-                  if r.get("is_error") and r.get("content") not in (NOT_EXECUTED, STOPPED)]
-        recap = [{"type": "text", "text": text} for text in (self._recap(), *failed)]
-        self.messages = [{"role": "user", "content": [*recap, *notes, *_look(self._grab(), self.screen)]}]
-        self.calls = 0
-
-    def _add_user(self, blocks: list[dict[str, Any]]) -> None:
-        """Appends a user turn. After Stopp the history can end with a user turn (results of an abandoned call): merge into it."""
-        last = self.messages[-1] if self.messages else None
-        if last and last["role"] == "assistant":
-            # an error left tool_use blocks without results: answer them, else every later call is rejected
-            open_uses = [b for b in last["content"] if getattr(b, "type", None) == "tool_use"]
-            if open_uses:
-                results = [_stopped_result(b) for b in open_uses]
-                self.messages.append({"role": "user", "content": results})
-                last = self.messages[-1]
-        if last and last["role"] == "user":
-            last["content"].extend(blocks)
-        else:
-            self.messages.append({"role": "user", "content": blocks})
+            # A user image is accepted at the start of a chain.
+            self.previous_response_id, self.chain_calls = None, 0
+            self._run_azure([_user_input([self._recap() if len(self.asked) > 1 else text], shot, texts)])
 
     def _run_azure(self, items: list[dict[str, Any]]) -> None:
+        headers = {"extra_headers": {"X-HV-Task-Id": self.task_id}} if self.provider == "hausverwalter" else {}
         for _ in range(MAX_STEPS):
             if not self._may_call():
                 return
-            request = {"model": self.model(), "instructions": self.system, "tools": [{"type": "computer"}],
-                       "reasoning": {"effort": EFFORT}, "input": items, "previous_response_id": self.previous_response_id}
+            request = {
+                "model": AZURE_MODEL,
+                "instructions": self.system,
+                "tools": [{"type": "computer"}],
+                "reasoning": {"effort": EFFORT},
+                "input": items,
+                "previous_response_id": self.previous_response_id,
+            }
             try:
-                response = self._call(lambda: self.client.responses.create(**request))
+                response = self._call(lambda: self.client.responses.create(**request, **headers))
             except Stopped:
                 return  # the chain stays at the last answered response; the next message starts a fresh one
+            except APIStatusError as exc:
+                self._account_problem(exc)
+                return
+            except APIConnectionError:
+                message = NO_CONNECTION if self.provider == "hausverwalter" else AZURE_NO_CONNECTION
+                self._problem(message, "verbindung")
+                return
+            except OpenAIError:
+                self._problem(LUNA_FAILED)
+                return
+            if response.usage is not None:
+                self._meter(response.usage)
+            if response.status in ("failed", "incomplete", "cancelled"):
+                self._problem(LUNA_FAILED)
+                return
             self.previous_response_id = response.id
             self.chain_calls += 1
-            self._meter(_AzureUsage(response.usage.input_tokens, response.usage.output_tokens), AZURE_MODEL, AZURE_PRICE_PER_MTOK, AZURE_PREMIUM)
             for item in response.output:
                 if item.type == "message":
                     text = "".join(part.text for part in item.content if part.type == "output_text").strip()
+                    if any(part.type == "refusal" for part in item.content):
+                        self._problem(LUNA_FAILED)
+                        return
                     if text:
                         self._say(text)
             calls = [item for item in response.output if item.type == "computer_call"]
@@ -647,7 +481,7 @@ class Session:
                 self.open_calls = calls  # the next message answers them with the current screen
                 return
             shot, texts = self._grab(), _texts_block(self.screen)
-            extra = [*(f"Aktion fehlgeschlagen: {e}" for e in errors), *(b["text"] for b in self._drain_inbox())]
+            extra = [*(f"Aktion fehlgeschlagen: {e}" for e in errors), *self._drain_inbox()]
             if self.chain_calls >= AZURE_CHAIN_CALLS:
                 # the server would resend every old screenshot: start a fresh chain with a short recap instead
                 self.previous_response_id, self.chain_calls = None, 0
@@ -657,56 +491,6 @@ class Session:
             if extra or texts:
                 items.append(_user_input([*extra, *([texts] if texts else [])]))
         self._halt_steps()
-
-    def _run_chat(self) -> None:
-        """OpenAI chat completions with our `computer` function (TensorX). Screenshots come back as a user message."""
-        for _ in range(MAX_STEPS):
-            if not self._may_call():
-                return
-            _prune(self.messages, KEEP_SCREENSHOTS)
-            try:
-                response = self._call(lambda: self.client.chat.completions.create(model=self.model(), tools=[CHAT_TOOL], messages=self.messages))
-            except Stopped:
-                return
-            self._meter(_AzureUsage(response.usage.prompt_tokens, response.usage.completion_tokens), self.model(), TENSORX_PRICE_PER_MTOK, 1.0)
-            message = response.choices[0].message
-            if (message.content or "").strip():
-                self._say(message.content.strip())
-            calls = message.tool_calls or []
-            self.messages.append({
-                "role": "assistant",
-                "content": message.content or "",
-                **({"tool_calls": [{"id": c.id, "type": "function", "function": {"name": c.function.name, "arguments": c.function.arguments}} for c in calls]} if calls else {}),
-            })
-            if not calls:
-                pending = [block["text"] for block in self._drain_inbox()]
-                if not pending:
-                    return  # finished or waiting for the user's answer
-                self._continue_chat(pending)
-                continue
-            errors: list[str] = []
-            for call in calls:
-                result = "Nicht ausgeführt: eine Aktion davor ist fehlgeschlagen." if errors else self._chat_action(call)
-                if result != "OK" and not errors:
-                    errors.append(result)
-                self.messages.append({"role": "tool", "tool_call_id": call.id, "content": result})
-            if self.stop_event.is_set():
-                return
-            notes = [block["text"] for block in self._drain_inbox()]
-            self._continue_chat(["Bildschirm nach deinen Aktionen.", *notes], errors)
-        self._halt_steps()
-
-    def _continue_chat(self, texts: list[str], errors: list[str] = ()) -> None:
-        """Screenshot as the next user message; after COMPACT_AFTER_CALLS calls a fresh conversation with a recap."""
-        shot = self._grab()
-        if self.calls < COMPACT_AFTER_CALLS:
-            self.messages.append(_chat_look(texts, shot, self.screen))
-            return
-        failed = [f"Letzte Aktion fehlgeschlagen: {e}" for e in errors if e != STOPPED]
-        self.messages = [{"role": "system", "content": self.system}, _chat_look([self._recap(), *failed, *texts], shot, self.screen)]
-        self.calls = 0
-
-    # --- one model call --------------------------------------------------------------------
 
     def _may_call(self) -> bool:
         """Pause, Stopp and the local budget, before every model call."""
@@ -743,36 +527,37 @@ class Session:
             raise box["error"]
         return box["response"]
 
-    def _meter(self, usage: Any, model: str, price: dict[str, float], premium: float = metering.REGIONAL_PREMIUM) -> None:
-        """Counts tokens and cost: internal providers against the local tenant budget, customers only as an estimate."""
-        self.calls += 1
-        self.tokens_in += usage.input_tokens + (usage.cache_creation_input_tokens or 0) + (usage.cache_read_input_tokens or 0)
+    def _meter(self, usage: Any) -> None:
+        self.tokens_in += usage.input_tokens
         self.tokens_out += usage.output_tokens
         if self.con is None:
-            self.cost_micro_usd += metering.cost_micro_usd(usage, price, premium)
+            self.cost_micro_usd += metering.cost_micro_usd(usage)
         else:
-            self.cost_micro_usd += metering.record_usage(self.con, self.tenant_id, self.task_id, usage, None, model, price, premium)
+            self.cost_micro_usd += metering.record_usage(self.con, self.tenant_id, self.task_id, usage, AZURE_MODEL)
 
-    def _account_problem(self, exc: anthropic.APIStatusError) -> bool:
-        """hausverwalter.ai refusals end the task with one clear line. Other providers' errors are raised."""
-        if exc.status_code == 402 and _error_type(exc) == "budget_exhausted":
-            self._problem(_error_message(exc) or BUDGET_EXHAUSTED)
-        elif exc.status_code == 401:
-            self._problem(KEY_INVALID)
-        elif self.provider != "hausverwalter":
-            return False
-        elif exc.status_code == 403:
-            self._problem(KEY_FORBIDDEN)
-        elif exc.status_code == 429:
-            self._problem(TOO_MANY_CALLS)
-        elif exc.status_code >= 500:
-            self._problem(SERVICE_DOWN)
+    def _account_problem(self, exc: APIStatusError) -> None:
+        if self.provider == "hausverwalter":
+            if exc.status_code == 402 and _error_type(exc) == "budget_exhausted":
+                self._problem(_error_message(exc) or BUDGET_EXHAUSTED, "guthaben")
+            elif exc.status_code == 401:
+                self._problem(KEY_INVALID, "zugang")
+            elif exc.status_code == 403:
+                self._problem(KEY_FORBIDDEN, "zugang")
+            elif exc.status_code == 429:
+                self._problem(TOO_MANY_CALLS, "verbindung")
+            elif exc.status_code >= 500:
+                self._problem(SERVICE_DOWN, "verbindung")
+            else:
+                self._problem(LUNA_FAILED)
+        elif exc.status_code in (401, 403):
+            self._problem(AZURE_KEY_INVALID, "zugang")
         else:
-            return False
-        return True
+            self._problem(LUNA_FAILED)
 
-    def _problem(self, text: str) -> None:
-        self._set_fehlerart(classify_problem(text))
+    def _problem(self, text: str, art: str = "sonstiges") -> None:
+        self._set_fehlerart(art)
+        if self.datenschutz_aktiv():
+            self.notice = BUDGET_EXHAUSTED if art == "guthaben" else text
         self.log(PROBLEM + text)
         self.error_count += 1
 
@@ -819,28 +604,6 @@ class Session:
 
     # --- actions ---------------------------------------------------------------------------
 
-    def _chat_action(self, call: Any) -> str:
-        """One `computer` function call; returns "OK" or the error for the model."""
-        try:
-            action = json.loads(call.function.arguments or "{}")
-            if call.function.name != "computer" or "action" not in action:
-                raise ValueError(f"Unbekannter Aufruf: {call.function.name} {call.function.arguments}")
-        except ValueError as exc:
-            return self._failed(exc)
-        self._wait_while_paused()
-        if self.stop_event.is_set():
-            return STOPPED
-        self.log(f"Aktion: {_describe(action)}")
-        self._did(action)
-        self.acting = True
-        try:
-            self._act(action, look=False)
-        except Exception as exc:  # report to the model, it can try another way
-            return self._failed(exc)
-        finally:
-            self.acting = False
-        return "OK"
-
     def _run_actions(self, call: Any) -> list[str]:
         """One computer call's actions in order; stops at the first failure. Returns error texts."""
         for openai_action in call.actions:
@@ -856,48 +619,13 @@ class Session:
             try:
                 self._act(action, look=False)
             except Exception as exc:  # report to the model, it can try another way
-                error = self._failed(exc)
-                return [] if self.stop_event.is_set() else [error]
+                return [] if self.stop_event.is_set() else [self._failed(exc)]
             finally:
                 self.acting = False
         return []
 
-    def _execute_toolset(self, tool_uses: list[Any]) -> list[dict[str, Any]]:
-        """Toolset turn: run members in order, stop at the first failure, answer every block."""
-        results, failed = [], False
-        for tu in tool_uses:
-            if failed:
-                result = {"type": "tool_result", "tool_use_id": tu.id, "content": NOT_EXECUTED, "is_error": True}
-            else:
-                result = self._execute(tu, {"action": tu.name, **tu.input})
-                failed = result.get("is_error", False)
-            results.append({**result, "toolset_name": tu.toolset_name})  # every toolset result echoes it
-        return results
-
-    def _execute(self, tool_use: Any, action: dict[str, Any] | None = None) -> dict[str, Any]:
-        action = dict(tool_use.input) if action is None else action
-        self._wait_while_paused()
-        if self.stop_event.is_set():
-            return {"type": "tool_result", "tool_use_id": tool_use.id, "content": STOPPED, "is_error": True}
-        self.log(f"Aktion: {_describe(action)}")
-        try:
-            if action["action"] == "cursor_position":
-                x, y = self.screen.cursor_in_screenshot()
-                return {"type": "tool_result", "tool_use_id": tool_use.id, "content": f"X={x},Y={y}"}
-            self._did(action)
-            self.acting = True
-            try:
-                shot = self._act(action)
-            finally:
-                self.acting = False
-            return {"type": "tool_result", "tool_use_id": tool_use.id, "content": _look(shot, self.screen) if shot else "OK"}
-        except Exception as exc:  # report to the model, it can try another way
-            return {"type": "tool_result", "tool_use_id": tool_use.id, "content": self._failed(exc), "is_error": True}
-
     def _failed(self, exc: Exception) -> str:
-        """Error text for the model. Interrupted by Stopp is no error."""
-        if self.stop_event.is_set():
-            return STOPPED
+        """Error text for the model."""
         self.error_count += 1
         self.log(f"Fehler: {exc}")
         return str(exc)
@@ -908,16 +636,16 @@ class Session:
         while self.pause_event.is_set() and not self.stop_event.is_set():
             time.sleep(STOP_POLL_SECONDS)
 
-    def _drain_inbox(self) -> list[dict[str, Any]]:
-        """User messages that arrived since the last call, as text blocks for the next user turn."""
-        blocks = []
+    def _drain_inbox(self) -> list[str]:
+        """User messages that arrived since the last call."""
+        notes = []
         while True:
             try:
                 text = self.inbox.get_nowait()
             except queue.Empty:
-                return blocks
+                return notes
             self.asked.append(text)
-            blocks.append({"type": "text", "text": USER_NOTE.format(text)})
+            notes.append(USER_NOTE.format(text))
 
     def _say(self, text: str) -> None:
         self.log(f"KI: {text}")
@@ -936,80 +664,45 @@ class Session:
         return f"Auftrag des Nutzers (neueste Nachricht zuletzt): {' / '.join(asked)}\nBisher erledigt (letzte Aktionen): {done}{said}\nMach ab dem aktuellen Bildschirm weiter."
 
 
-def ensure_tenant(con, tenant_id: str, budget_usd: float) -> None:
-    con.execute(
-        "INSERT OR IGNORE INTO tenants VALUES (?, ?, ?, ?, strftime('%s','now'))",
-        (tenant_id, tenant_id, f"{MODEL}#{tenant_id}", round(budget_usd * 1_000_000)),
+def hausverwalter_client(key: str, http_client: Any = None) -> OpenAI:
+    return OpenAI(
+        base_url=HV_API_BASE.rstrip("/") + "/v1",
+        api_key=key,
+        default_headers={"X-HV-Client": CLIENT_HEADER},
+        http_client=http_client,
+        max_retries=0,
     )
-    con.commit()
 
 
-def hausverwalter_client(key: str, http_client: Any = None) -> anthropic.Anthropic:
-    """Anthropic SDK against the hausverwalter.ai API: the customer's key as Bearer token, our client header on every call."""
-    return anthropic.Anthropic(base_url=HV_API_BASE, auth_token=key, default_headers={"X-HV-Client": CLIENT_HEADER}, http_client=http_client)
-
-
-def _make_client(provider: str) -> Any:
+def _make_client(provider: str) -> OpenAI:
     if provider == "hausverwalter":
         key = load_api_key()
         if not key:
             raise MissingKey(NO_KEY)
         return hausverwalter_client(key)
-    if provider == "vertex":
-        return _vertex_client()
-    if provider == "azure":
-        return _azure_client()
-    if provider == "tensorx":
-        from openai import OpenAI
-
-        return OpenAI(base_url=TENSORX_URL, api_key=os.environ["TENSORX_API_KEY"])
-    return AnthropicBedrock(aws_region=REGION)
+    return _azure_client()
 
 
-def _vertex_client() -> AnthropicVertex:
-    """Google Cloud credentials from ADC (gcloud auth application-default login)."""
-    return AnthropicVertex(project_id=os.environ["HV_GCP_PROJECT"], region=os.environ.get("HV_GCP_REGION", "europe-west1"))
-
-
-def _azure_client() -> Any:
-    """Azure OpenAI v1 endpoint (Responses API); start.command supplies both values at start, nothing on disk."""
-    from openai import OpenAI
-
+def _azure_client() -> OpenAI:
+    """Azure OpenAI v1 endpoint supplied by the internal launcher."""
     return OpenAI(base_url=os.environ["AZURE_RESPONSES_BASE_URL"].rstrip("/"), api_key=os.environ["AZURE_API_KEY"])
 
 
-def _error_type(exc: anthropic.APIStatusError) -> str | None:
-    """error.type from an error body like {"type": "error", "error": {"type": "budget_exhausted", ...}}."""
+def _error_fields(exc: APIStatusError) -> dict[str, Any]:
+    # The SDK normally unwraps the error object before exposing it as body.
     body = exc.body if isinstance(exc.body, dict) else {}
-    error = body.get("error")
-    return error.get("type") if isinstance(error, dict) else None
+    error = body.get("error", body)
+    return error if isinstance(error, dict) else {}
 
 
-def _error_message(exc: anthropic.APIStatusError) -> str | None:
-    body = exc.body if isinstance(exc.body, dict) else {}
-    error = body.get("error")
-    return error.get("message") if isinstance(error, dict) else None
+def _error_type(exc: APIStatusError) -> str | None:
+    kind = _error_fields(exc).get("type")
+    return kind if isinstance(kind, str) else None
 
 
-def _stopped_result(tool_use: Any) -> dict[str, Any]:
-    result = {"type": "tool_result", "tool_use_id": tool_use.id, "content": STOPPED, "is_error": True}
-    if getattr(tool_use, "toolset_name", None):
-        result["toolset_name"] = tool_use.toolset_name
-    return result
-
-
-@dataclass
-class _AzureUsage:
-    """Responses / chat usage in the shape metering expects (cached input billed as input)."""
-
-    input_tokens: int
-    output_tokens: int
-    cache_creation_input_tokens: int = 0
-    cache_read_input_tokens: int = 0
-
-
-def _image(data: str) -> dict[str, Any]:
-    return {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": data}}
+def _error_message(exc: APIStatusError) -> str | None:
+    message = _error_fields(exc).get("message")
+    return " ".join(message.split()) if isinstance(message, str) else None
 
 
 def _texts_block(screen: Any) -> str | None:
@@ -1018,46 +711,6 @@ def _texts_block(screen: Any) -> str | None:
     if not texts:
         return None
     return OCR_HEADER + "\n" + "\n".join(f"{text[:60]} @ {x},{y}" for text, x, y in texts)
-
-
-def _look(shot: str, screen: Any) -> list[dict[str, Any]]:
-    """Screenshot plus its text list, as Anthropic content blocks."""
-    texts = _texts_block(screen)
-    return [_image(shot), *([{"type": "text", "text": texts}] if texts else [])]
-
-
-def _chat_look(texts: list[str], shot: str, screen: Any) -> dict[str, Any]:
-    """User message in OpenAI chat format: texts, screenshot, text list."""
-    content: list[dict[str, Any]] = [{"type": "text", "text": text} for text in texts]
-    content.append({"type": "image_url", "image_url": {"url": _screenshot_url(shot)}})
-    texts_block = _texts_block(screen)
-    if texts_block:
-        content.append({"type": "text", "text": texts_block})
-    return {"role": "user", "content": content}
-
-
-def _prune(messages: list[dict[str, Any]], keep: int) -> None:
-    """Replaces all but the newest `keep` screenshots (and their text lists) with a short note, in place."""
-    seen = 0
-
-    def walk(blocks: list[Any]) -> None:
-        nonlocal seen
-        for i in range(len(blocks) - 1, -1, -1):
-            block = blocks[i]
-            if not isinstance(block, dict):
-                continue
-            if block.get("type") == "tool_result" and isinstance(block.get("content"), list):
-                walk(block["content"])
-            elif block.get("type") in ("image", "image_url"):
-                seen += 1
-                if seen > keep:
-                    blocks[i] = {"type": "text", "text": OLD_SCREENSHOT}
-            elif block.get("type") == "text" and block.get("text", "").startswith(OCR_HEADER) and seen >= keep:
-                blocks[i] = {"type": "text", "text": OLD_TEXTS}  # list sits after its image, so it is reached first
-
-    for message in reversed(messages):
-        if message["role"] == "user" and isinstance(message["content"], list):
-            walk(message["content"])
 
 
 def _screenshot_url(data: str) -> str:

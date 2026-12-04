@@ -59,6 +59,7 @@ main() {
   say "3/5 Python 3.12 und Pakete installieren (beim ersten Mal 1–2 Minuten)"
   rm -rf "$VENV"
   "$UV" venv --quiet --python 3.12 --python-preference only-managed "$VENV"
+  # requirements.txt supplies the Responses API client for GPT-5.6 Luna.
   "$UV" pip install --quiet --python "$PY" -r "$APP/requirements.txt"
 
   say "4/5 hausverwalter.ai-API-Schlüssel"

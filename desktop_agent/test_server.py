@@ -22,22 +22,26 @@ from types import ModuleType
 from unittest import mock
 
 import httpx2
-from anthropic import AnthropicBedrock
-
-os.environ.setdefault("HV_METERING_DB", os.path.join(tempfile.mkdtemp(), "m.sqlite"))
 
 import agent  # noqa: E402
 import local_auth  # noqa: E402
 import server  # noqa: E402
 
-USAGE = {"input_tokens": 10, "output_tokens": 1, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}
+USAGE = {"input_tokens": 10, "output_tokens": 1, "total_tokens": 11}
 CLICK = {
-    "id": "m1", "type": "message", "role": "assistant", "model": "m", "stop_reason": "tool_use", "stop_sequence": None, "usage": USAGE,
-    "content": [{"type": "tool_use", "id": "t1", "name": "computer", "input": {"action": "left_click", "coordinate": [1, 2]}}],
+    "id": "resp_1", "object": "response", "model": agent.AZURE_MODEL, "status": "completed", "usage": USAGE,
+    "output": [{
+        "type": "computer_call", "id": "item_1", "call_id": "call_1", "status": "completed",
+        "actions": [{"type": "click", "button": "left", "x": 1, "y": 2}], "pending_safety_checks": [],
+    }],
 }
-DONE = {"id": "m2", "type": "message", "role": "assistant", "model": "m", "stop_reason": "end_turn", "stop_sequence": None, "usage": USAGE,
-        "content": [{"type": "text", "text": "Fertig."}]}
-BOTOCORE = sys.modules.get("botocore") is not None or __import__("importlib").util.find_spec("botocore") is not None
+DONE = {
+    "id": "resp_2", "object": "response", "model": agent.AZURE_MODEL, "status": "completed", "usage": USAGE,
+    "output": [{
+        "type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
+        "content": [{"type": "output_text", "text": "Fertig.", "annotations": []}],
+    }],
+}
 
 
 class FakeScreen:
@@ -68,13 +72,12 @@ class ServerTest(unittest.TestCase):
         self.screen = FakeScreen()
 
         def make_session(log):
-            client = AnthropicBedrock(aws_region="eu-central-1", aws_access_key="test-access-key", aws_secret_key="x",
-                                      http_client=httpx2.Client(transport=httpx2.MockTransport(handler)))
-            with mock.patch.dict(os.environ, {"HV_PROVIDER": "bedrock"}):
-                session = agent.Session(tenant_id="server-test", screen=self.screen, client=client, log=log)
-            agent.ensure_tenant(session.con, "server-test", 5)
-            self.addCleanup(session.con.close)
-            return session
+            client = agent.hausverwalter_client(
+                "test-key", http_client=httpx2.Client(transport=httpx2.MockTransport(handler)),
+            )
+            self.addCleanup(client.close)
+            return agent.Session(tenant_id="server-test", screen=self.screen, client=client, log=log,
+                                 provider="hausverwalter")
 
         self.state = server.State(make_session)
         self.token = "test-token-123"
@@ -120,7 +123,6 @@ class ServerTest(unittest.TestCase):
     def test_binds_to_loopback_only(self):
         self.assertEqual(self.http.server_address[0], "127.0.0.1")
 
-    @unittest.skipUnless(BOTOCORE, "anthropic[bedrock] not installed")
     def test_stop_is_instant(self):
         self.assertEqual(self.request("POST", "/send", {"text": "Klick da"})[0], 204)
         self.assertTrue(self.entered.wait(2))
@@ -143,7 +145,6 @@ class ServerTest(unittest.TestCase):
         self.state.thread.join(2)
         self.assertIn("KI: Fertig.", self.state.lines)
 
-    @unittest.skipUnless(BOTOCORE, "anthropic[bedrock] not installed")
     def test_pause_shows_at_once(self):
         self.request("POST", "/send", {"text": "Klick da"})
         self.assertTrue(self.entered.wait(2))
@@ -208,7 +209,7 @@ def _idle_session():
     session.screen = FakeScreen()
     session.cost_micro_usd = session.tokens_in = session.tokens_out = session.error_count = 0
     session.acting = False
-    session.provider = "bedrock"
+    session.provider = "hausverwalter"
     return session
 
 
